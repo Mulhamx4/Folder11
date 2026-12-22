@@ -8,7 +8,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__, catalog, convert, design, journal, lint, organize, pipeline, providers, winfolder
+from . import __version__, brand, catalog, convert, design, folders, journal, lint, organize, pipeline, providers
 from .paths import F11Error, repo_root
 
 
@@ -23,15 +23,35 @@ def _icon_dict(icon: catalog.Icon, score: float | None = None) -> dict:
 
 
 def resolve_ico(spec: str) -> tuple[Path, str]:
-    """ICON argument -> (ico file, human label). Accepts a catalog name/alias, an .svg or an .ico path."""
+    """ICON argument -> (icon file, human label). Accepts a catalog name/alias, an .svg, .ico or .png path.
+
+    On macOS a .png is used as is (Finder icons go up to 1024 px, an ICO stops at 256);
+    on Windows it is turned into a multi-size ICO first."""
     p = Path(spec).expanduser()
     if p.suffix.lower() == ".ico" and p.is_file():
         return p, p.name
+    if p.suffix.lower() == ".png" and p.is_file():
+        if sys.platform == "darwin":
+            return p, p.name
+        return _png_to_ico(p), p.name
     if p.suffix.lower() == ".svg" and p.is_file():
         return convert.cached_ico(p, None), p.name
     icon = catalog.get(spec)
     root = repo_root()
     return convert.cached_ico(icon.svg_path(root), icon.small_path(root), icon.name), icon.name
+
+
+def _png_to_ico(png: Path) -> Path:
+    from PIL import Image
+    from .paths import data_home
+    out = data_home() / "png"
+    out.mkdir(parents=True, exist_ok=True)
+    ico = out / f"png-{hashlib.sha1(png.read_bytes()).hexdigest()[:12]}.ico"
+    if not ico.exists():
+        img = Image.open(png).convert("RGBA")
+        frames = [img.resize((n, n), Image.LANCZOS) for n in convert.SIZES]
+        frames[-1].save(ico, sizes=[(n, n) for n in convert.SIZES], append_images=frames[:-1])
+    return ico
 
 
 def _key(ico: Path) -> str:
@@ -79,7 +99,7 @@ def cmd_convert(a) -> dict:
 def cmd_apply(a) -> dict:
     ico, label = resolve_ico(a.icon)
     entry = journal.new("apply", {"folder": a.folder, "icon": a.icon})
-    op = winfolder.apply(Path(a.folder), ico, _key(ico), force=a.force)
+    op = folders.apply(Path(a.folder), ico, _key(ico), label, force=a.force)
     entry["ops"].append(op)
     journal.save(entry)
     folder = op["before"]["folder"]
@@ -91,7 +111,7 @@ def cmd_reset(a) -> dict:
     entry = journal.new("reset", {"folders": a.folders})
     done = []
     for f in a.folders:
-        op = winfolder.reset(Path(f), force=a.force)
+        op = folders.reset(Path(f), force=a.force)
         entry["ops"].append(op)
         done.append(op["before"]["folder"])
     journal.save(entry)
@@ -103,7 +123,7 @@ def cmd_status(a) -> dict:
     folder = Path(a.folder).expanduser().resolve()
     if not folder.is_dir():
         raise F11Error(f"Not a folder: {folder}")
-    icon = winfolder.current_icon(folder)
+    icon = folders.current_icon(folder)
     return {"folder": str(folder), "icon_resource": icon,
             "_text": f"{folder}: {icon or 'no custom icon'}"}
 
@@ -176,6 +196,40 @@ def cmd_lint(a) -> dict:
     if bad:
         raise F11Error(text)
     return {"results": results, "_text": text}
+
+
+def cmd_logos(a) -> dict:
+    found = brand.find_logos(a.folder, a.limit)
+    text = "\n".join(f"{f['score']:6.1f}  {f['relative']}" for f in found) or "No logo-like files found."
+    return {"folder": a.folder, "logos": found, "_text": text}
+
+
+def _crop(value):
+    if not value:
+        return None
+    parts = [float(x) for x in value.split(",")]
+    if len(parts) != 4:
+        raise F11Error("--crop needs four numbers: left,top,right,bottom (fractions 0-1)")
+    return parts
+
+
+def cmd_brand(a) -> dict:
+    logo = a.logo
+    if not logo:
+        found = brand.find_logos(a.folder, 1)
+        if not found:
+            raise F11Error(f"No logo found in {a.folder}; pass one with --logo.")
+        logo = found[0]["path"]
+    made = brand.build(logo, a.color, a.style, _crop(a.crop), a.clear_background, a.recolor)
+    out = {"folder": a.folder, "logo": logo, "color": made["color"], "style": made["style"], "ico": made["ico"], "icon": made["icon"], "preview": made["preview"]}
+    if a.preview_only:
+        out["_text"] = f"Preview: {made['preview']}\n  logo:  {logo}\n  color: {made['color']}\nNothing applied."
+        return out
+    applied = cmd_apply(argparse.Namespace(folder=a.folder, icon=made["icon"], force=a.force))
+    out["journal"] = applied["journal"]
+    out["_text"] = (f"Brand icon on {applied['folder']}\n  logo:  {logo}\n  color: {made['color']}\n"
+                    f"Undo with: f11 undo {applied['journal']}")
+    return out
 
 
 def _plan_text(plan: dict) -> str:
@@ -254,6 +308,31 @@ def cmd_mcp(a) -> dict:
     return {"_text": ""}
 
 
+def cmd_panel(a) -> dict:
+    """Open the control panel in the browser and wait for the choices (Ctrl+C to stop)."""
+    from . import panel
+    opened = panel.open_panel(a.folder, a.lang, browser=not a.no_browser)
+    print(f"Folder11 panel: {opened['url']}", file=sys.stderr, flush=True)
+    try:
+        while True:
+            out = panel.wait(opened["panel_id"], 3600)
+            if out.get("status") != "waiting":
+                break
+    finally:
+        panel.stop()
+    return {**out, "_text": json.dumps(out, ensure_ascii=False, indent=1)}
+
+
+def cmd_setup(a) -> dict:
+    from . import setup
+    out = setup.run(code=not a.no_code, desktop=not a.no_desktop, remove=a.remove)
+    lines = [*out["results"]]
+    if not a.remove:
+        lines += ["", "Open a new chat and say, for example:", "  «سو أيقونات لمجلداتي»  or  \"folder icons\"",
+                  "Folder11 opens a small page to choose the folder, the purpose and the style."]
+    return {**out, "_text": "\n".join(lines)}
+
+
 def cmd_shell(a) -> dict:
     from . import shellmenu
     if a.action == "install":
@@ -271,7 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--json", action="store_true", help="machine-readable output")
 
     p = argparse.ArgumentParser(prog="f11", parents=[common],
-                                description="Folder11: find, convert and apply Windows 11 style folder icons.")
+                                description="Folder11: find, convert and apply Windows 11 style folder icons (Windows and macOS).")
     p.add_argument("--version", action="version", version=f"f11 {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -329,6 +408,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-name", action="store_true", help="skip the file-name rule")
     s.set_defaults(func=cmd_lint)
 
+    s = sub.add_parser("logos", parents=[common], help="list likely logo files inside a project folder")
+    s.add_argument("folder")
+    s.add_argument("--limit", type=int, default=15)
+    s.set_defaults(func=cmd_logos)
+
+    s = sub.add_parser("brand", parents=[common], help="project icon: its own logo on a folder in the brand colour")
+    s.add_argument("folder")
+    s.add_argument("--logo", help="logo file (svg, png, jpg, pdf, ai); default: best match from 'f11 logos'")
+    s.add_argument("--color", help="tab colour, #RRGGBB; default: taken from the logo")
+    s.add_argument("--style", default="light",
+                   help="light (Windows 11, white front + coloured tab, default), solid, or any style from "
+                        "`f11 styles`: macos_light, macos_solid, macos_dark, macos_auto, or a custom one")
+    s.add_argument("--crop", help="cut the logo out of a bigger page: left,top,right,bottom as fractions 0-1")
+    s.add_argument("--clear-background", action="store_true", help="remove a flat coloured background around the logo")
+    s.add_argument("--recolor", help="paint the whole logo one colour, e.g. a white logo made dark: #2E3338")
+    s.add_argument("--preview-only", action="store_true", help="build and show the icon without applying it")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(func=cmd_brand)
+
     org = argparse.ArgumentParser(add_help=False)
     org.add_argument("folder")
     org.add_argument("--ai", help="also sort what rules cannot: anthropic, openai, gemini, ollama, none")
@@ -355,6 +453,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("mcp", parents=[common], help="run the MCP server on stdio (for Claude Desktop, Cursor, ...)")
     s.set_defaults(func=cmd_mcp)
+
+    s = sub.add_parser("setup", parents=[common], help="connect Folder11 to Claude Code and Claude Desktop")
+    s.add_argument("--remove", action="store_true", help="disconnect it again")
+    s.add_argument("--no-code", action="store_true", help="leave Claude Code alone")
+    s.add_argument("--no-desktop", action="store_true", help="leave Claude Desktop alone")
+    s.set_defaults(func=cmd_setup)
+
+    s = sub.add_parser("panel", parents=[common], help="open the local control panel: purpose, style and live previews")
+    s.add_argument("folder", nargs="?")
+    s.add_argument("--lang", default="ar")
+    s.add_argument("--no-browser", action="store_true", help="only print the link")
+    s.set_defaults(func=cmd_panel)
 
     s = sub.add_parser("shell", parents=[common], help="add or remove the Explorer right-click menu")
     s.add_argument("action", choices=["install", "uninstall"])
@@ -384,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     text = result.pop("_text", "")
     if args.json:
         print(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=1))
-    else:
+    elif text:                                   # `f11 mcp` returns no text: stdout must stay pure JSON-RPC
         print(text)
     return 0
 
